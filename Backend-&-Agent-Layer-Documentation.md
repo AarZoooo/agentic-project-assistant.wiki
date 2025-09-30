@@ -4,15 +4,23 @@ This document describes the architecture and logic of the backend server, which 
 
 ---
 
-### 1. Architecture
+### 1. Architecture & Dependencies
 
-The backend is built using **Java 21+** and **Spring Boot 3**. This single application exposes a REST API for the frontend and contains all the core agentic logic, powered by the **LangChain4j** library. This unified approach simplifies development and deployment.
+The backend is built using **Java 21+** and **Spring Boot 3**. This single application exposes a REST API for the frontend and contains all the core agentic logic, powered by the **LangChain4j** library.
 
-The standard Spring Boot project structure is used:
--   `controller/`: For API endpoints.
--   `service/`: For business logic, including the main `AgentService`.
--   `dto/`: Data Transfer Objects for API requests and responses.
--   `tools/`: Self-contained classes that represent agent tools.
+#### Key Dependencies (`pom.xml`):
+-   **`spring-boot-starter-web`**: For exposing RESTful API endpoints.
+-   **`langchain4j`**: The core library for agent orchestration, LLM integration, and RAG pipelines.
+-   **`langchain4j-spring-boot-starter`**: Simplifies LangChain4j configuration within a Spring environment.
+-   **`milvus-sdk-java`**: The official Java client for interacting with Milvus.
+-   **`spring-boot-starter-data-mongodb`**: For connecting to and interacting with MongoDB.
+
+#### Project Structure:
+-   **`config/`**: Contains configuration beans for tools and services.
+-   **`controller/`**: For API endpoints (`AgentController`).
+-   **`service/`**: For business logic, including the central `AgentService`.
+-   **`dto/`**: Data Transfer Objects for the API contract.
+-   **`tools/`**: Self-contained classes that represent agent tools.
 
 ---
 
@@ -60,28 +68,66 @@ The backend exposes the following RESTful endpoints for the frontend to consume.
 
 ---
 
-### 3. Agent Logic (RAG Workflow)
+### 3. Agent Logic & Workflow
 
-For each incoming chat message, the `AgentService` executes a Retrieval-Augmented Generation (RAG) workflow:
+The `AgentService` is the central orchestrator. It manages the two primary workflows: Indexing and Chat.
 
-1.  **Receive Query:** The user's message is received from the `/api/chat` endpoint.
+#### Indexing Workflow (`/api/index`)
+1.  **Receive Files:** The service accepts a list of files from the controller.
+2.  **Chunking:** Each file's content is passed to a `CodeChunker` utility, which splits the code into smaller, logical segments (e.g., by method or class).
+3.  **Embedding:** Each chunk is sent to an embedding model via LangChain4j.
+4.  **Storage:** The resulting vector embeddings, along with their source code and file path metadata, are persisted to the **Milvus** `code_chunks` collection.
+
+#### RAG Workflow (`/api/chat`)
+1.  **Receive Query:** The user's message is passed to the `AgentService`.
 2.  **Embed Query:** The message is converted into a vector embedding.
-3.  **Search:** The agent uses the `MilvusSearchTool` to query the `code_chunks` collection in Milvus, retrieving the most semantically similar code snippets.
+3.  **Search:** The agent uses the `MilvusSearchTool` to find the most relevant code chunks in Milvus.
 4.  **Construct Prompt:** A detailed prompt is constructed for the LLM, containing the original user query and the retrieved code chunks as context.
-5.  **Generate Response:** The prompt is sent to the configured Large Language Model (e.g., GPT-4, Gemini).
+5.  **Generate Response:** The prompt is sent to the configured LLM.
 6.  **Return Answer:** The LLM's generated response is sent back to the frontend.
 
 ---
 
 ### 4. Tool Library
 
-The agent's capabilities are defined by its available tools.
+The agent's capabilities are defined by its available tools, which are injected as beans into the `AgentService`.
 
 #### Phase 1 Tools (Read-Only)
--   `MilvusSearchTool`: Takes a user query, embeds it, and searches Milvus for relevant code chunks.
--   `FileReadTool`: Reads the content of a specific file from the indexed project.
+-   **`MilvusSearchTool`**:
+    -   *Input:* A natural language query (string).
+    -   *Action:* Embeds the query and performs a similarity search against the Milvus `code_chunks` collection.
+    -   *Output:* A list of the most relevant `source_code` snippets (string).
+-   **`FileReadTool`**:
+    -   *Input:* A file path (string).
+    -   *Action:* Reads the full, original content of a file from the user's project (Note: Requires a mechanism to access the files indexed in the session).
+    -   *Output:* The file's content (string).
 
 #### Phase 3 Tools (Read-Write)
--   `WriteFileTool`: Takes a file path and new content, and overwrites the existing file.
--   `CreateFileTool`: Creates a new file at a specified path with given content.
--   `DeleteFileTool`: Deletes a file at a specified path.
+-   **`WriteFileTool`**:
+    -   *Input:* A file path and new content (strings).
+    -   *Action:* Overwrites the target file. **Requires user approval from the frontend before execution.**
+    -   *Output:* A status message (e.g., "Successfully wrote to file.java").
+
+---
+
+### 5. Configuration (`application.yml`)
+
+The backend requires configuration to connect to external services.
+
+```yaml
+langchain4j:
+  chat-model:
+    provider: open-ai
+    open-ai:
+      api-key: ${OPENAI_API_KEY}
+      model-name: gpt-4-turbo
+
+spring:
+  data:
+    mongodb:
+      uri: mongodb://localhost:27017/agent_db
+
+milvus:
+  host: localhost
+  port: 19530
+```
