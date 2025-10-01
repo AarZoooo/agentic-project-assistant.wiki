@@ -1,31 +1,33 @@
 # Data Layer Documentation
 
-This document outlines the database architecture for the agentic project assistant. The application uses a two-database approach to manage its memory: a document database for conversational history and a vector database for semantic knowledge.
+This document specifies exactly what data is stored by the project assistant, how it is structured, and the rationale behind key design decisions. The application uses a **two-database architecture**:  
+
+- **MongoDB** for conversational history (short-term memory).  
+- **Milvus** for vector embeddings of source code (long-term semantic memory).  
 
 ---
 
-### 1. MongoDB: Conversational Memory
+## 1. MongoDB: Conversational Memory
 
-MongoDB serves as the agent's **short-term, conversational memory**. It is used to store the history of interactions, allowing the application to be stateful and reference past messages within a single session.
+MongoDB stores complete chat sessions, enabling the assistant to reference past messages.  
+Each conversation is stored as **one document** in the `conversations` collection.
 
--   **Database:** `agent_db`
--   **Collection:** `conversations`
--   **Implementation:** The Spring Boot application will interact with this collection via a `ConversationRepository` interface extending `MongoRepository`.
+### Database
+- **Database:** `agent_db`  
+- **Collection:** `conversations`
 
-#### Schema: `conversations` Collection
-
-Each document represents a single, complete chat session. Storing the entire conversation in one document is efficient for retrieval.
+### Schema Example
 
 ```json
 {
-  "_id": "convo_12345",
-  "userId": "user_abc", 
+  "_id": "convo_12345",              // Unique identifier for the conversation
+  "userId": "user_abc",              // User reference
+  "title": "Refactoring UserDAO",    // Optional conversation title
   "createdAt": "2025-09-30T12:00:00Z",
-  "title": "Refactoring UserDAO",
   "messages": [
     {
-      "role": "user",
-      "content": "How can I refactor UserDAO.java?",
+      "role": "user",                // "user" or "assistant"
+      "content": "How can I refactor UserDAO.java?", // May contain text or code
       "timestamp": "2025-09-30T12:00:10Z"
     },
     {
@@ -33,33 +35,71 @@ Each document represents a single, complete chat session. Storing the entire con
       "content": "You can use a try-with-resources statement...",
       "timestamp": "2025-09-30T12:00:15Z"
     }
-  ]
+  ],
+
+  // Optional (commented for now, can be enabled later)
+  // "model": "gpt-5",
+  // "tokensUsed": 245,
+  // "latencyMs": 1200
 }
 ```
 
+### Notes
+- **One doc per conversation** simplifies retrieval.  
+- `messages.content` supports free text and inline code snippets.  
+- Metadata fields (`model`, `tokensUsed`, etc.) are optional placeholders for future analytics.  
+
 ---
 
-### 2. Milvus: Codebase Knowledge (RAG)
+## 2. Milvus: Codebase Knowledge (RAG)
 
-Milvus serves as the agent's **long-term, semantic memory**. It stores vector embeddings of the user's source code, enabling the Retrieval-Augmented Generation (RAG) functionality. This allows the agent to find the most relevant code snippets to answer a query, even if the keywords don't match exactly.
+Milvus stores **vector embeddings** of source code. Each chunk of code is stored separately with metadata so the assistant can locate and reason about specific parts of a file.  
 
--   **Collection:** `code_chunks`
+### Collection
+- **Collection:** `code_chunks`
 
-#### Schema: `code_chunks` Collection
+### Schema
 
-Each entry represents a small, indexed piece of a source code file.
+| Field Name    | Type            | Description                                                                 |
+| :------------ | :-------------- | :-------------------------------------------------------------------------- |
+| `chunk_id`    | `INT64`         | Primary key. Unique ID for the code chunk.                                  |
+| `file_path`   | `VARCHAR(512)`  | Relative path of the file in the project.                                   |
+| `file_hash`   | `VARCHAR(64)`   | SHA-256 hash of the entire file at the time of embedding. Detects changes.  |
+| `start_line`  | `INT`           | First line number of this chunk in the file.                                |
+| `end_line`    | `INT`           | Last line number of this chunk in the file.                                 |
+| `source_code` | `VARCHAR(4096)` | Raw text of the chunk.                                                      |
+| `embedding`   | `FloatVector`   | Vector embedding representing the semantic meaning of `source_code`.        |
 
-| Field Name  | Data Type       | Description                                              |
-| :---------- | :-------------- | :------------------------------------------------------- |
-| `chunk_id`  | `INT64`         | **Primary Key**. A unique ID for each code chunk.        |
-| `file_path` | `VARCHAR(512)`  | The relative path of the source file for citation.       |
-| `source_code` | `VARCHAR(4096)` | The raw text of the code chunk itself for context.       |
-| `embedding` | `FloatVector`   | The vector embedding of the `source_code`.               |
+### Indexing Configuration
+- **Index Type:** `IVF_FLAT`  
+- **Metric Type:** `L2` (Euclidean distance)  
+- **nlist:** `1024`  
 
-#### Indexing Configuration
+### Chunking Strategy
+- Fixed-size chunks (e.g., ~512–1024 tokens).  
+- Overlap of 10–20% between adjacent chunks to preserve context continuity.  
+- Chunks can be re-embedded selectively using `file_hash` + `start_line`/`end_line` if a file changes.  
 
-To ensure efficient similarity searches, the `embedding` field will be indexed within Milvus.
+---
 
--   **Index Type:** `IVF_FLAT` (A standard, balanced index for speed and accuracy).
--   **Metric Type:** `L2` (Euclidean distance, a common choice for measuring similarity between embeddings).
--   **`nlist`:** `1024` (The number of clusters for the index).
+## 3. Design Rationale
+
+1. **MongoDB for Conversations**  
+   - Flexible schema for chat history.  
+   - Efficient retrieval by `_id`.  
+   - Storing all messages in one document keeps session context atomic.  
+
+2. **Milvus for Embeddings**  
+   - Designed for vector similarity search.  
+   - Metadata (path, lines, hash) allows traceability and selective updates.  
+   - Fixed-size chunks make retrieval more uniform and predictable.  
+
+3. **File Hashes**  
+   - Prevent stale embeddings when files are edited.  
+   - Enable efficient “diff and re-embed” workflows later.  
+
+4. **No Cross-Linking (for now)**  
+   - Conversations and embeddings are independent.  
+   - Future enhancement: store references to `chunk_id` used in answers for traceability.  
+
+---
